@@ -136,6 +136,12 @@ struct ContentView: View {
                 if floatingProgressPosition == nil {
                     floatingProgressPosition = CGPoint(x: geometry.size.width / 2, y: 150)
                 }
+                if UserDefaults.standard.bool(forKey: "photoclear.dat2.inFlight") {
+                    let lastStage = UserDefaults.standard.string(forKey: "photoclear.dat2.lastStage") ?? "处理阶段未知"
+                    message = "检测到上一次 DAT2 任务意外中断。最后记录阶段：\(lastStage)。建议先选 CPU 并使用较低内存预算重试。"
+                    showMessage = true
+                    UserDefaults.standard.set(false, forKey: "photoclear.dat2.inFlight")
+                }
             }
             .animation(.spring(response: 0.42, dampingFraction: 0.82), value: originalImage != nil)
             .animation(.spring(response: 0.38, dampingFraction: 0.8), value: enhancedImage != nil)
@@ -556,6 +562,7 @@ struct ContentView: View {
                 Button {
                     processingTask?.cancel()
                     processingTask = nil
+                    UserDefaults.standard.set(false, forKey: "photoclear.dat2.inFlight")
                     isProcessing = false
                     livePreviewImage = nil
                     livePreviewTileRect = nil
@@ -874,8 +881,8 @@ struct ContentView: View {
                 compact: compact
             )
             Text(dat2DetailEngineEnabled
-                 ? "针对真实照片纹理、轻微模糊和压缩痕迹优化；可改善布料、头发等细节，但不保证还原原图已丢失的信息。"
-                 : "开启后使用内嵌 DAT2 模型重建照片纹理；关闭时继续使用现有 Real-ESRGAN。")
+                 ? "使用内嵌 DAT2 重建纹理，改善轻微模糊和压缩痕迹；无法恢复原图中已丢失的信息。"
+                 : "开启后使用内嵌 DAT2 重建照片纹理；关闭时继续使用现有 Real-ESRGAN。")
                 .font(.system(size: 9, weight: .medium))
                 .foregroundStyle(Color(red: 0.53, green: 0.60, blue: 0.69))
                 .fixedSize(horizontal: false, vertical: true)
@@ -912,7 +919,7 @@ struct ContentView: View {
                     }
                 }
                 .padding(.top, 4)
-                Text("GPU 目前因闪退风险暂时关闭；CPU / ANE 可选。")
+                Text("GPU 因设备闪退风险暂时关闭；CPU / ANE 可选。")
                     .font(.system(size: 8, weight: .medium))
                     .foregroundStyle(Color(red: 0.56, green: 0.62, blue: 0.70))
                 VStack(alignment: .leading, spacing: 2) {
@@ -938,7 +945,7 @@ struct ContentView: View {
                     .foregroundStyle(Color(red: 0.57, green: 0.63, blue: 0.71))
                 }
                 .padding(.top, 3)
-                Text("预算仅限制图像工作区；iOS 仍需额外内存，系统压力大时可能终止 App。")
+                Text("iOS 还需预留系统内存；此预算不是进程硬上限。")
                     .font(.system(size: 8, weight: .medium))
                     .foregroundStyle(Color(red: 0.58, green: 0.62, blue: 0.69))
                     .fixedSize(horizontal: false, vertical: true)
@@ -1146,6 +1153,10 @@ struct ContentView: View {
     private func runAIUpscale() {
         guard let originalImage, !isProcessing else { return }
         isProcessing = true
+        if dat2DetailEngineEnabled {
+            UserDefaults.standard.set(true, forKey: "photoclear.dat2.inFlight")
+            UserDefaults.standard.set("开始 DAT2 处理", forKey: "photoclear.dat2.lastStage")
+        }
         livePreviewImage = nil
         livePreviewTileRect = nil
         livePreviewTileIndex = 0
@@ -1167,6 +1178,7 @@ struct ContentView: View {
                             guard isProcessing else { return }
                             processingProgress = min(max(progress, 0.02), 0.99)
                             processingStage = stage
+                            UserDefaults.standard.set(stage, forKey: "photoclear.dat2.lastStage")
                         }
                     } livePreview: { preview, tileRect, tileIndex, tileCount in
                         Task { @MainActor in
@@ -1193,6 +1205,7 @@ struct ContentView: View {
                 }
                 await MainActor.run {
                     enhancedImage = result.image
+                    UserDefaults.standard.set(false, forKey: "photoclear.dat2.inFlight")
                     livePreviewImage = nil
                     livePreviewTileRect = nil
                     livePreviewTileIndex = 0
@@ -1209,6 +1222,7 @@ struct ContentView: View {
             } catch {
                 await MainActor.run {
                     isProcessing = false
+                    UserDefaults.standard.set(false, forKey: "photoclear.dat2.inFlight")
                     processingTask = nil
                     livePreviewImage = nil
                     livePreviewTileRect = nil
