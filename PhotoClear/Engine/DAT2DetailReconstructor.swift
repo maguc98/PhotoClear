@@ -324,6 +324,7 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
                     do {
                         prediction = try model.prediction(from: inputProvider)
                     } catch {
+                        if Task.isCancelled { throw CancellationError() }
                         throw RealESRGANError.processingFailed("DAT2 推理失败：\(error.localizedDescription)")
                     }
                     // Core ML prediction is synchronous and cannot be interrupted
@@ -473,6 +474,7 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
             }
         }
 
+        try Task.checkCancellation()
         ciContext.render(
             finalImage,
             toBitmap: finalMapping.pointer,
@@ -481,6 +483,7 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
             format: .RGBA8,
             colorSpace: colorSpace
         )
+        try Task.checkCancellation()
 
         let finalData = Data(
             bytesNoCopy: finalMapping.pointer,
