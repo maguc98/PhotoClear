@@ -7,6 +7,7 @@ struct ContentView: View {
     @State private var originalImage: UIImage?
     @State private var enhancedImage: UIImage?
     @State private var isProcessing = false
+    @State private var isCancellationRequested = false
     @State private var processingProgress: Double = 0
     @State private var processingStage = "准备处理照片…"
     @State private var comparisonPosition: CGFloat = 0.5
@@ -560,25 +561,27 @@ struct ContentView: View {
                     .foregroundStyle(Color.blue)
                     .contentTransition(.numericText())
                 Button {
+                    guard !isCancellationRequested else { return }
+                    isCancellationRequested = true
+                    processingStage = "正在安全停止当前分块…"
                     processingTask?.cancel()
-                    processingTask = nil
-                    UserDefaults.standard.set(false, forKey: "photoclear.dat2.inFlight")
-                    isProcessing = false
-                    livePreviewImage = nil
-                    livePreviewTileRect = nil
-                    livePreviewTileIndex = 0
-                    livePreviewTileCount = 0
-                    enhancedImage = nil
-                    processingProgress = 0
-                    processingStage = "已停止处理"
                 } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.red)
-                        .frame(width: 30, height: 30)
-                        .background(Color.red.opacity(0.10), in: Circle())
+                    Group {
+                        if isCancellationRequested {
+                            ProgressView()
+                                .tint(.red)
+                                .scaleEffect(0.72)
+                        } else {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    .frame(width: 30, height: 30)
+                    .background(Color.red.opacity(0.10), in: Circle())
                 }
-                .accessibilityLabel("停止 AI 处理")
+                .disabled(isCancellationRequested)
+                .accessibilityLabel(isCancellationRequested ? "正在安全停止" : "停止 AI 处理")
             }
 
             GeometryReader { bar in
@@ -1153,6 +1156,7 @@ struct ContentView: View {
     private func runAIUpscale() {
         guard let originalImage, !isProcessing else { return }
         isProcessing = true
+        isCancellationRequested = false
         if dat2DetailEngineEnabled {
             UserDefaults.standard.set(true, forKey: "photoclear.dat2.inFlight")
             UserDefaults.standard.set("开始 DAT2 处理", forKey: "photoclear.dat2.lastStage")
@@ -1212,6 +1216,7 @@ struct ContentView: View {
                     livePreviewTileCount = 0
                     processingTask = nil
                     comparisonPosition = 0.5
+                    isCancellationRequested = false
                     isProcessing = false
                     completeProgress()
                     if result.inputWasDownscaled {
@@ -1222,6 +1227,7 @@ struct ContentView: View {
             } catch {
                 await MainActor.run {
                     isProcessing = false
+                    isCancellationRequested = false
                     UserDefaults.standard.set(false, forKey: "photoclear.dat2.inFlight")
                     processingTask = nil
                     livePreviewImage = nil
