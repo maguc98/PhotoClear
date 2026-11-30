@@ -116,7 +116,7 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
             let model = try await MLModel.load(contentsOf: modelURL, configuration: configuration)
             return storeModelValue(model, for: mode)
         } catch {
-            throw RealESRGANError.processingFailed("DAT2 模型加载失败：\\(error.localizedDescription)")
+            throw RealESRGANError.processingFailed("DAT2 模型加载失败：\(error.localizedDescription)")
         }
     }
 
@@ -138,7 +138,7 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
             throw RealESRGANError.invalidModel
         }
 
-        progress(0.06, "正在分析照片尺寸…")
+        progress(0.065, "正在分析照片尺寸与内存预算…")
         guard let rawImage = CIImage(image: image, options: [.applyOrientationProperty: true]) else {
             throw RealESRGANError.invalidImage
         }
@@ -174,6 +174,7 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
             : 1.0
         let width = max(1, Int((Double(originalWidth) * resizeFactor).rounded()))
         let height = max(1, Int((Double(originalHeight) * resizeFactor).rounded()))
+        progress(0.07, "安全工作尺寸：\(width) × \(height)，正在分配画布…")
         let workingImage = normalizedImage
             .transformed(by: CGAffineTransform(scaleX: CGFloat(resizeFactor), y: CGFloat(resizeFactor)))
             .cropped(to: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
@@ -195,6 +196,7 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
             CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
         )
 
+        progress(0.075, "正在分配分块输出画布…")
         let stageMapping = try allocateMappedBuffer(byteCount: stageBytes)
         var stageBufferOwned = true
         defer {
@@ -217,20 +219,58 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
         }
         stageContext.interpolationQuality = .high
 
-        // Seed the live preview canvas with a 4x baseline of the source image.
-        // This keeps not-yet-processed regions from appearing black or transparent.
-        if let baselineCGImage = ciContext.createCGImage(workingImage, from: CGRect(x: 0, y: 0, width: width, height: height)) {
-            stageContext.draw(
+        // Keep the final 4x output canvas untouched until each tile is actually
+        // reconstructed. The preview gets its own small canvas so preparing the
+        // first tile does not also allocate/draw a full-resolution 4x source image.
+        let previewMaxDimension = 1024
+        let previewScale = min(
+            1.0,
+            CGFloat(previewMaxDimension) / CGFloat(max(stageWidth, stageHeight))
+        )
+        let previewWidth = max(1, Int((CGFloat(stageWidth) * previewScale).rounded(.down)))
+        let previewHeight = max(1, Int((CGFloat(stageHeight) * previewScale).rounded(.down)))
+        let previewBytes = previewWidth * previewHeight * 4
+        let previewMapping = try allocateMappedBuffer(byteCount: previewBytes)
+        var previewBufferOwned = true
+        defer {
+            if previewBufferOwned {
+                _ = munmap(previewMapping.pointer, previewBytes)
+                try? FileManager.default.removeItem(at: previewMapping.url)
+            }
+        }
+
+        guard let previewContext = CGContext(
+            data: previewMapping.pointer,
+            width: previewWidth,
+            height: previewHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: previewWidth * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo.rawValue
+        ) else {
+            throw RealESRGANError.allocationFailed
+        }
+        previewContext.interpolationQuality = .high
+
+        // A low-resolution source baseline is enough for the live viewport.
+        // Completed DAT2 tiles are then drawn over it at their true output positions.
+        if let baselineCGImage = ciContext.createCGImage(
+            workingImage,
+            from: CGRect(x: 0, y: 0, width: width, height: height)
+        ) {
+            previewContext.draw(
                 baselineCGImage,
-                in: CGRect(x: 0, y: stageHeight - height * modelScale, width: stageWidth, height: stageHeight)
+                in: CGRect(x: 0, y: 0, width: previewWidth, height: previewHeight)
             )
         }
+        progress(0.08, "预览画布已准备，正在转换首块输入…")
 
         let xStarts = tileStarts(for: width)
         let yStarts = tileStarts(for: height)
         let totalTiles = max(1, xStarts.count * yStarts.count)
         var completedTiles = 0
-        progress(0.09, "正在准备照片分块…")
+        let previewInterval = max(1, (totalTiles + 11) / 12)
+        progress(0.09, "正在准备第一块 DAT2 输入…")
 
         for yIndex in yStarts.indices {
             if Task.isCancelled { throw CancellationError() }
@@ -260,6 +300,9 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
                 let contentWidth = max(0, validWidth - cropLeft - cropRight)
                 let contentHeight = max(0, validHeight - cropTop - cropBottom)
 
+                if completedTiles == 0 {
+                    progress(0.09, "正在转换第 1/\(totalTiles) 块输入像素…")
+                }
                 try autoreleasepool {
                     let tileRect = CGRect(x: CGFloat(x0), y: CGFloat(y0), width: CGFloat(tileSize), height: CGFloat(tileSize))
                     let tileImage = workingImage.clampedToExtent().cropped(to: tileRect)
@@ -273,6 +316,9 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
                     let inputProvider = try MLDictionaryFeatureProvider(dictionary: [
                         "image": MLFeatureValue(pixelBuffer: inputBuffer)
                     ])
+                    if completedTiles == 0 {
+                        progress(0.10, "首块输入已就绪，正在执行 DAT2 推理…")
+                    }
                     let prediction: MLFeatureProvider
                     do {
                         prediction = try model.prediction(from: inputProvider)
@@ -286,6 +332,9 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
                         throw RealESRGANError.unsupportedOutput
                     }
 
+                    if completedTiles == 0 {
+                        progress(0.12, "首块推理完成，正在转换增强结果…")
+                    }
                     let outputImage = CIImage(cvPixelBuffer: outputBuffer)
                     guard let outputCGImage = ciContext.createCGImage(
                         outputImage,
@@ -315,15 +364,21 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
                         height: CGFloat(contentHeight * modelScale)
                     )
                     stageContext.draw(croppedOutput, in: destination)
+                    let previewDestination = CGRect(
+                        x: destination.minX * previewScale,
+                        y: destination.minY * previewScale,
+                        width: destination.width * previewScale,
+                        height: destination.height * previewScale
+                    )
+                    previewContext.draw(croppedOutput, in: previewDestination)
                 }
 
                 completedTiles += 1
-                // Live preview snapshots are expensive for large canvases.
-                // Publish every second tile (and always the final tile) to reduce CI
-                // bitmap-copy/render overhead without making the UI feel stale.
-                if completedTiles.isMultiple(of: 2) || completedTiles == totalTiles {
-                    stageContext.flush()
-                    if let snapshot = stageContext.makeImage() {
+                // Full-canvas snapshots are expensive. Publish a downsampled
+                // viewport preview at most ~12 times per photo, plus the final tile.
+                if completedTiles.isMultiple(of: previewInterval) || completedTiles == totalTiles {
+                    previewContext.flush()
+                    if let snapshot = previewContext.makeImage() {
                         let normalizedTileRect = CGRect(
                             x: CGFloat(x0 + cropLeft) / CGFloat(width),
                             y: CGFloat(y0 + cropTop) / CGFloat(height),
@@ -340,12 +395,13 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
                 }
                 let fraction = Double(completedTiles) / Double(totalTiles)
                 progress(
-                    0.09 + fraction * 0.82,
+                    0.13 + fraction * 0.78,
                     "DAT2 正在重建照片纹理 · \(completedTiles)/\(totalTiles)"
                 )
             }
         }
 
+        stageContext.flush()
         let stageData = Data(
             bytesNoCopy: stageMapping.pointer,
             count: stageBytes,
