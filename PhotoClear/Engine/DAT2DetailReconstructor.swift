@@ -131,6 +131,7 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
     ) async throws -> RealESRGANResult {
         progress(0.02, "正在初始化 DAT2 · \(computeMode.title) 模式…")
         let model = try await loadModel(using: computeMode)
+        try Task.checkCancellation()
         progress(0.06, "DAT2 模型已就绪，正在准备照片…")
 
         guard model.modelDescription.inputDescriptionsByName["image"]?.type == .image,
@@ -325,6 +326,9 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
                     } catch {
                         throw RealESRGANError.processingFailed("DAT2 推理失败：\(error.localizedDescription)")
                     }
+                    // Core ML prediction is synchronous and cannot be interrupted
+                    // mid-kernel. Honor cancellation immediately after it returns.
+                    try Task.checkCancellation()
 
                     guard let outputBuffer = prediction.featureValue(for: "upscaled")?.imageBufferValue,
                           CVPixelBufferGetWidth(outputBuffer) == tileSize * modelScale,
@@ -373,6 +377,7 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
                     previewContext.draw(croppedOutput, in: previewDestination)
                 }
 
+                try Task.checkCancellation()
                 completedTiles += 1
                 // Full-canvas snapshots are expensive. Publish a downsampled
                 // viewport preview at most ~12 times per photo, plus the final tile.
@@ -401,6 +406,7 @@ final class DAT2DetailReconstructor: @unchecked Sendable {
             }
         }
 
+        try Task.checkCancellation()
         stageContext.flush()
         let stageData = Data(
             bytesNoCopy: stageMapping.pointer,
